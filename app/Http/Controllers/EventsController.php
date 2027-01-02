@@ -15,8 +15,10 @@ use App\Models\UserRole;
 use App\Support\ClubAccess;
 use App\Support\GameScores;
 use App\Support\Logo;
+use App\Support\Stream;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Carbon;
 use Illuminate\Validation\Rule;
 use Illuminate\Validation\ValidationException;
 
@@ -46,7 +48,7 @@ class EventsController extends Controller
     public function show(Request $request, int $event, GamesController $games): JsonResponse
     {
         $record = Event::where('id', $event)
-            ->first(['id', 'name', 'logo', 'event_type', 'date_start', 'date_end', 'pitches', 'timeouts']);
+            ->first(['id', 'name', 'logo', 'event_type', 'date_start', 'date_end', 'pitches', 'timeouts', 'pitch_streams']);
 
         abort_if($record === null, 404);
 
@@ -104,6 +106,8 @@ class EventsController extends Controller
                 'date_end' => substr((string) $record->date_end, 0, 10),
                 'pitches' => (int) $record->pitches,
                 'timeouts' => (int) $record->timeouts,
+                // Stream links by pitch, as entered, for the admins who can change them.
+                'streams' => $canEdit ? (object) $record->pitch_streams : null,
             ],
             'teams' => $teams,
             'canEdit' => $canEdit,
@@ -114,7 +118,7 @@ class EventsController extends Controller
             'rosters' => $this->rostersFor($request, $event),
             'canAssignAdmins' => $canAssignAdmins,
             'admins' => $canEdit ? $this->adminsFor($event) : [],
-            'adminChoices' => $canAssignAdmins ? $this->adminChoices($event) : [],
+            'adminChoices' => $canAssignAdmins ? $this->adminChoices($event, (bool) $request->user()?->is_admin) : [],
         ]);
     }
 
@@ -410,9 +414,9 @@ class EventsController extends Controller
         ], 201);
     }
 
-    public function update(Request $request, int $event): JsonResponse
+    public function update(Request $request, int $event, GamesController $gamesController): JsonResponse
     {
-        $record = Event::where('id', $event)->first(['id', 'logo']);
+        $record = Event::where('id', $event)->first(['id', 'logo', 'date_start', 'date_end', 'pitch_streams']);
 
         abort_if($record === null, 404);
 
@@ -433,45 +437,62 @@ class EventsController extends Controller
             'date_end' => ['required', 'date', 'after_or_equal:date_start'],
             'pitches' => ['required', 'integer', 'min:'.max(1, $inUse), 'max:50'],
             'timeouts' => ['required', 'integer', 'min:0', 'max:99'],
+            // By pitch number.
+            'streams' => ['sometimes', 'array'],
+            'streams.*' => Stream::rules(),
             'logo' => Logo::rules(),
         ], [
             'pitches.min' => $inUse > 1 ? "A game is on pitch {$inUse}, so there must be at least {$inUse} pitches." : 'There must be at least 1 pitch.',
         ]);
 
+        // Only games inside the current dates: older events can have some outside, which must not block saving.
+        $games = Game::where('event_id', (string) $event)
+            ->whereDate('start_time', '>=', substr((string) $record->date_start, 0, 10))
+            ->whereDate('start_time', '<=', substr((string) $record->date_end, 0, 10));
+        $first = $games->min('start_time');
+        $last = $games->max('start_time');
+        $errors = [];
+
+        if ($first !== null && Carbon::parse($first)->toDateString() < Carbon::parse($data['date_start'])->toDateString()) {
+            $errors['date_start'] = 'A game is on '.Carbon::parse($first)->format('j F Y').', so the event must start by then.';
+        }
+
+        if ($last !== null && Carbon::parse($last)->toDateString() > Carbon::parse($data['date_end'])->toDateString()) {
+            $errors['date_end'] = 'A game is on '.Carbon::parse($last)->format('j F Y').", so the event can't end before then.";
+        }
+
+        if ($errors !== []) {
+            throw ValidationException::withMessages($errors);
+        }
+
+        $oldStreams = $record->pitch_streams ?? [];
+        $streams = array_intersect_key(array_filter($data['streams'] ?? $oldStreams), array_flip(range(1, (int) $data['pitches'])));
+        $logo = Logo::store($request, 'events');
+
         Event::where('id', $event)->update([
             'name' => $data['name'],
-            'logo' => Logo::replace($request, 'events', $record->logo),
+            'logo' => $logo ?? $record->logo,
             'event_type' => (int) $data['event_type'],
             'date_start' => $data['date_start'],
             'date_end' => $data['date_end'],
             'pitches' => (int) $data['pitches'],
             'timeouts' => (int) $data['timeouts'],
+            'pitch_streams' => $streams === [] ? null : $streams,
         ]);
+
+        if ($logo !== null) {
+            Logo::delete($record->logo);
+        }
+
+        // People already watching a game there get the new link; everyone else gets it when they open one.
+        Game::where('event_id', (string) $event)
+            ->whereIn('pitch', array_keys(array_diff_assoc($streams, $oldStreams) + array_diff_assoc($oldStreams, $streams)))
+            ->whereNotNull('started_at')
+            ->whereNull('finished_at')
+            ->pluck('id')
+            ->each(fn ($id) => $gamesController->broadcastGame($event, (int) $id));
 
         return response()->json(null, 204);
-    }
-
-    public function updateLogo(Request $request, int $event): JsonResponse
-    {
-        $record = Event::where('id', $event)->first(['id', 'logo']);
-
-        abort_if($record === null, 404);
-
-        abort_unless($request->user()?->canManageEvents($event), 403);
-
-        $request->validate([
-            'logo' => ['required', 'file', 'mimes:jpg,jpeg,png,webp,gif', 'max:2048'],
-        ]);
-
-        $logo = Logo::replace($request, 'events', $record->logo);
-
-        Event::where('id', $event)->update([
-            'logo' => $logo,
-        ]);
-
-        return response()->json([
-            'logo' => Logo::url($logo),
-        ]);
     }
 
     /** Site admins and global event admins make someone an admin of this event only. */
@@ -503,7 +524,7 @@ class EventsController extends Controller
     }
 
     /** Everyone who could be made an admin of this event, the likeliest first: on its rosters, then admins of other events. */
-    private function adminChoices(int $event)
+    private function adminChoices(int $event, bool $withEmails)
     {
         // A player is on one team's roster per event.
         $teamOf = EventRoster::join('teams', 'teams.id', '=', 'event_rosters.team_id')
@@ -520,12 +541,14 @@ class EventsController extends Controller
 
         return User::whereNotIn('id', $this->eventAdmins($event)->select('user_id'))
             ->orderBy('name')
-            ->get(['id', 'name'])
+            ->get(['id', 'name', 'email'])
             // Stable sort, so names stay in order within each group.
             ->sortBy(fn ($user) => $teamOf->has($user->id) ? 0 : ($pastAdmin->has($user->id) ? 1 : 2))
             ->map(fn ($user) => [
                 'id' => (int) $user->id,
                 'name' => $user->name,
+                // Only site admins see emails.
+                'email' => $withEmails ? $user->email : null,
                 'team' => $teamOf[$user->id] ?? null,
                 'club' => $clubOf[$user->id] ?? null,
                 'past_admin' => $pastAdmin->has($user->id),
@@ -619,8 +642,17 @@ class EventsController extends Controller
             }
         }
 
-        return $teams->map(function ($team) use ($request, $playersByTeam, $taken, $membersByClub) {
-            $canManage = $this->canManageRoster($request->user(), $team->club_id);
+        $user = $request->user();
+        $isAdmin = (bool) $user?->is_admin;
+        // The same rule as canManageRoster(), without a query per team; RolesTest holds the two together.
+        $adminClubs = $user === null || $isAdmin ? collect() : UserRole::where('user_id', $user->id)
+            ->where('role_id', Role::CLUB_ADMIN)
+            ->whereNotNull('club_id')
+            ->whereNull('event_id')
+            ->pluck('club_id');
+
+        return $teams->map(function ($team) use ($isAdmin, $adminClubs, $playersByTeam, $taken, $membersByClub) {
+            $canManage = $isAdmin || $adminClubs->contains($team->club_id);
             $available = [];
 
             if ($canManage && $team->club_id !== null) {

@@ -18,6 +18,8 @@ const away = 2;
 const send =
     vi.fn<(change: Change, offline: Offline | null) => Promise<unknown>>();
 const onSettled = vi.fn();
+// Clears the held changes from the server.
+const clear = vi.fn<() => Promise<unknown>>();
 const onRefused = vi.fn<(message: string) => void>();
 // Stands in for the browser's own storage.
 let stored: string | null;
@@ -338,7 +340,7 @@ describe('changes held for the admins', () => {
         const { scoring, shown } = setUp();
         scoring.load(stopped, [event()], 8, Date.now());
 
-        await scoring.adopt(heldChanges([record], teams, Date.now()));
+        await scoring.adopt(heldChanges([record], teams, Date.now()), clear);
 
         expect(shown().offline).toBe(false);
         expect(ids(shown())).toEqual([5, 77]);
@@ -464,7 +466,9 @@ describe('changes held for the admins', () => {
         send.mockRejectedValueOnce(lost);
         const done = vi.fn();
 
-        scoring.adopt(heldChanges([record], teams, Date.now())).then(done);
+        scoring
+            .adopt(heldChanges([record], teams, Date.now()), clear)
+            .then(done);
         await vi.advanceTimersByTimeAsync(1_000);
         expect(done).not.toHaveBeenCalled();
         expect(shown().offline).toBe(true);
@@ -478,6 +482,83 @@ describe('changes held for the admins', () => {
             'record',
             'clock',
         ]);
+    });
+
+    it('are sent when the admin tries again after signing back in', async () => {
+        const { scoring, shown } = setUp();
+        const changes = heldChanges([record], teams, Date.now());
+        send.mockRejectedValueOnce(new ApiError(401, {}));
+        // Not arrived, so the server's copy must stay.
+        expect(await scoring.adopt(changes, clear)).toBe(false);
+        expect(shown().waiting).toHaveLength(2);
+
+        // Signed in from another tab, so this page never reopened.
+        expect(await scoring.adopt(changes, clear)).toBe(true);
+
+        expect(shown().refused).toBeNull();
+        expect(shown().waiting).toEqual([]);
+    });
+
+    it('have not all arrived when the server refuses one', async () => {
+        const { scoring } = setUp();
+        send.mockRejectedValueOnce(new ApiError(422, { type: 'No.' }));
+
+        expect(
+            await scoring.adopt(
+                heldChanges([record], teams, Date.now()),
+                clear,
+            ),
+        ).toBe(false);
+        expect(onRefused).toHaveBeenCalledWith('No.');
+        expect(kinds()).toEqual(['record', 'clock']);
+    });
+
+    it('wait for something already being sent', async () => {
+        const { scoring } = setUp();
+        const finish = heldSend();
+        const done = vi.fn();
+        scoring.record(goal);
+
+        scoring
+            .adopt(heldChanges([record], teams, Date.now()), clear)
+            .then(done);
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(done).not.toHaveBeenCalled();
+
+        finish();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(done).toHaveBeenCalledWith(true);
+        expect(kinds()).toEqual(['record', 'record', 'clock']);
+    });
+
+    it('are cleared from the server only once all of them have arrived', async () => {
+        const { scoring } = setUp();
+        const changes = heldChanges([record], teams, Date.now());
+        const finish = heldSend();
+        const adopting = scoring.adopt(changes, clear);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(clear).not.toHaveBeenCalled();
+
+        finish();
+        expect(await adopting).toBe(true);
+        expect(clear).toHaveBeenCalledOnce();
+
+        send.mockRejectedValue(new ApiError(422, {}));
+        expect(await scoring.adopt(changes, clear)).toBe(false);
+        expect(clear).toHaveBeenCalledOnce();
+    });
+
+    it('are not thrown away while some of them could still be sent', async () => {
+        const { scoring } = setUp();
+        send.mockRejectedValue(new ApiError(401, {}));
+        await scoring.adopt(heldChanges([record], teams, Date.now()), clear);
+
+        expect(await scoring.discardHeld(clear)).toBe(false);
+        expect(clear).not.toHaveBeenCalled();
+
+        scoring.discard();
+        expect(await scoring.discardHeld(clear)).toBe(true);
+        expect(clear).toHaveBeenCalledOnce();
     });
 
     it('are nothing when there are none', () => {
@@ -630,6 +711,107 @@ describe('scoring without a signal', () => {
         expect(ids(shown())).toEqual([id]);
         expect(stored).toBeNull();
         expect(shown().refused).toBeNull();
+    });
+});
+
+describe('scoring after being signed out', () => {
+    const signedOut = 'You have been signed out.';
+
+    it.each([401, 419])(
+        'keeps what was pressed and sends it as made then, after a %i',
+        async (status) => {
+            const { scoring, shown } = setUp();
+            scoring.load(stopped, [event({ id: 5 })], 12, Date.now());
+            send.mockRejectedValueOnce(new ApiError(status, {}));
+
+            const first = scoring.record(goal);
+            await vi.advanceTimersByTimeAsync(0);
+            expect(shown().refused).toContain(signedOut);
+            expect(onRefused).not.toHaveBeenCalled();
+            expect(onSettled).toHaveBeenCalledOnce();
+
+            // The page still gets live updates, and the scorer goes on pressing.
+            scoring.load(
+                stopped,
+                [event({ id: 5 }), event({ id: 6 })],
+                20,
+                Date.now(),
+            );
+            const second = scoring.record(goal);
+            await vi.advanceTimersByTimeAsync(60_000);
+            expect(send).toHaveBeenCalledOnce();
+            expect(ids(shown())).toEqual([5, 6, first, second]);
+            expect(JSON.parse(stored!)).toMatchObject({
+                changes: [{ kind: 'record' }, { kind: 'record' }],
+                offline: { seen: 12 },
+            });
+
+            scoring.retry();
+            await vi.advanceTimersByTimeAsync(0);
+            expect(shown().refused).toBeNull();
+            expect(shown().waiting).toEqual([]);
+            expect(stored).toBeNull();
+            const [change, offline] = send.mock.calls[1];
+            expect(changeRequest(change, offline).body).toMatchObject({
+                client_id: first,
+                ago: 60_000,
+                seen: 12,
+                playing: true,
+            });
+
+            // Back to normal after the next load.
+            scoring.load(
+                stopped,
+                [5, 6, first, second].map((id) => event({ id })),
+                22,
+                Date.now(),
+            );
+            expect(shown().added.map((item) => item.id)).toEqual([6]);
+            scoring.record(goal);
+            expect(send.mock.lastCall?.[1]).toBeNull();
+        },
+    );
+
+    it('sends them when the game is opened again after signing in', async () => {
+        const { scoring, leave } = setUp();
+        send.mockRejectedValueOnce(new ApiError(401, {}));
+        scoring.record(goal);
+        await vi.advanceTimersByTimeAsync(0);
+        leave();
+
+        let shown!: Scoring;
+        scoring.connect({
+            onChange: (next) => (shown = next),
+            onSettled,
+            onRefused,
+        });
+        await vi.advanceTimersByTimeAsync(0);
+
+        expect(send).toHaveBeenCalledTimes(2);
+        expect(shown.refused).toBeNull();
+        expect(shown.waiting).toEqual([]);
+        expect(stored).toBeNull();
+    });
+
+    it('sends them after the page is reloaded', async () => {
+        const before = setUp();
+        before.scoring.load(stopped, [], 12, Date.now());
+        send.mockRejectedValueOnce(new ApiError(401, {}));
+        const id = before.scoring.record(goal);
+        await vi.advanceTimersByTimeAsync(30_000);
+
+        const { shown } = setUp();
+        expect(ids(shown())).toEqual([id]);
+        await vi.advanceTimersByTimeAsync(0);
+
+        const [change, offline] = send.mock.lastCall!;
+        expect(changeRequest(change, offline).body).toMatchObject({
+            client_id: id,
+            ago: 30_000,
+            seen: 12,
+        });
+        expect(shown().waiting).toEqual([]);
+        expect(stored).toBeNull();
     });
 });
 

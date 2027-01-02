@@ -10,12 +10,14 @@ use App\Models\GameChange;
 use App\Models\GameEvent;
 use App\Models\HeldChange;
 use App\Models\Role;
+use App\Models\Team;
 use App\Models\User;
 use App\Models\UserRole;
 use App\Notifications\GameNeedsAttention;
 use App\Support\GameClock;
 use App\Support\GameScores;
 use App\Support\Logo;
+use App\Support\Stream;
 use Carbon\CarbonImmutable;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -44,9 +46,10 @@ class GamesController extends Controller
 
         abort_if($record === null, 404);
 
-        $eventRecord = Event::where('id', $event)->first(['name', 'timeouts']);
+        $eventRecord = Event::where('id', $event)->first(['name', 'timeouts', 'pitch_streams']);
         $user = $request->user();
         $canEdit = $this->canTimekeep($user, $event, $game);
+        $pitchStream = $eventRecord->pitch_streams[(int) $record->pitch] ?? null;
 
         return response()->json([
             'event' => [
@@ -57,6 +60,9 @@ class GamesController extends Controller
             ],
             'game' => $this->gamePayload($record),
             'targetScore' => $this->gameOutcome($game)['target'],
+            'stream' => Stream::embed($record->stream_url ?? $pitchStream, $request->getHost(), $record->finished_at !== null),
+            // The links as entered, for the admins who can change them.
+            'streamLinks' => $user?->canManageEvents($event) ? ['game' => $record->stream_url, 'pitch' => $pitchStream] : null,
             'canEdit' => $canEdit,
             // The code box: only for a signed-in user while nobody holds the game.
             'canClaim' => $user !== null && ! $canEdit && $record->timekeeper_id === null,
@@ -144,6 +150,8 @@ class GamesController extends Controller
      */
     private function authoriseScoring(Request $request, int $event, int $game): CarbonImmutable
     {
+        abort_unless(Game::where('id', $game)->where('event_id', (string) $event)->exists(), 404);
+
         $data = $request->validate([
             // How long ago it was made, not when: the device's own clock may be wrong. At most 30 days.
             'ago' => ['sometimes', 'integer', 'min:0', 'max:2592000000'],
@@ -157,8 +165,11 @@ class GamesController extends Controller
 
         if (! $this->canTimekeep($user, $event, $game, $offline ? $at : null)) {
             // Only from someone who has run this game, so nobody else can flag it.
-            if ($offline && GameChange::where('game_id', $game)->where('user_id', $user->id)->exists()) {
-                $this->flagGame($event, $game, "Changes {$user->name} made offline were not accepted, because they can't score this game any more. They are still on that device.");
+            if ($offline
+                && GameChange::where('game_id', $game)->where('user_id', $user->id)->exists()
+                && $this->flagGame($event, $game, "Changes {$user->name} made offline were not accepted, because they can't score this game any more. They are still on that device.")) {
+                // Not gameChanged: nothing in the game changed, so other offline devices missed nothing.
+                $this->broadcastGame($event, $game);
             }
 
             abort(403);
@@ -204,14 +215,20 @@ class GamesController extends Controller
      */
     private function hold(Request $request, int $event, int $game, CarbonImmutable $at, string $kind, array $data): JsonResponse
     {
-        HeldChange::create([
-            'game_id' => $game,
-            'user_id' => $request->user()->id,
-            'seen' => $request->integer('seen'),
-            'data' => ['kind' => $kind, ...$data],
-            'created_at' => $at,
-        ]);
+        DB::transaction(function () use ($request, $game, $at, $kind, $data) {
+            // Locked so nothing is kept for a game being deleted at the same moment.
+            Game::whereKey($game)->lockForUpdate()->firstOrFail(['id']);
+            HeldChange::create([
+                'game_id' => $game,
+                'user_id' => $request->user()->id,
+                'seen' => $request->integer('seen'),
+                'data' => ['kind' => $kind, ...$data],
+                'created_at' => $at,
+            ]);
+        });
         $this->flagGame($event, $game, "Changes {$request->user()->name} made offline arrived after this game had finished, so they are hidden. Reopen the game to see them.");
+        // Shows it on admins' open pages. Not gameChanged: other offline devices missed nothing.
+        $this->broadcastGame($event, $game);
 
         return response()->json(null, 202);
     }
@@ -225,8 +242,8 @@ class GamesController extends Controller
             ->map(fn ($change) => [...$change->data, 'held_id' => (int) $change->id, 'ago' => max(0, (int) $change->created_at->diffInMilliseconds(now()))]);
     }
 
-    /** Ask the event's admins to check a game. They're told once for each reason until it's checked. */
-    private function flagGame(int $event, int $game, string $reason): void
+    /** Ask the event's admins to check a game. They're told once for each reason until it's checked. True if it's new. */
+    private function flagGame(int $event, int $game, string $reason): bool
     {
         $added = DB::transaction(function () use ($event, $game, $reason) {
             $record = Game::where('id', $game)->where('event_id', (string) $event)->lockForUpdate()->first(['id', 'attention']);
@@ -240,7 +257,7 @@ class GamesController extends Controller
         });
 
         if (! $added) {
-            return;
+            return false;
         }
 
         $record = $this->gameQuery()->where('games.id', $game)->first();
@@ -253,24 +270,46 @@ class GamesController extends Controller
             // The scorer's change still has to be saved, whatever happens to the message about it.
             rescue(fn () => $admin->notify(new GameNeedsAttention($event, $game, "{$record->team_a_name} v {$record->team_b_name}", $reason)));
         }
+
+        return true;
     }
 
-    /** An admin has checked a flagged game, so nobody else needs to. Held changes stay until they're used. */
+    /** An admin has checked a flagged game, so nobody else needs to. Held changes stay until they're used or thrown away. */
     public function clearAttention(Request $request, int $event, int $game): JsonResponse
     {
         abort_unless($request->user()?->canManageEvents($event), 403);
 
-        // The last held change put into the game: any later one hasn't been looked at.
-        $data = $request->validate(['used' => ['sometimes', 'integer']]);
-        $found = Game::where('id', $game)->where('event_id', (string) $event)->update(['attention' => null]);
+        $data = $request->validate([
+            // The last held change put into the game or thrown away: any later one hasn't been looked at.
+            'used' => ['sometimes', 'integer'],
+            // The reasons the admin was shown: any other stays. A page opened before a deploy sends none, which clears them all.
+            'reasons' => ['sometimes', 'array'],
+            'reasons.*' => ['string'],
+        ]);
 
-        abort_unless($found > 0, 404);
+        DB::transaction(function () use ($event, $game, $data) {
+            // Locked so a reason added at the same moment isn't lost.
+            $record = Game::where('id', $game)->where('event_id', (string) $event)->lockForUpdate()->first(['id', 'attention']);
+
+            abort_if($record === null, 404);
+
+            $left = isset($data['reasons']) ? array_values(array_diff($record->attention ?? [], $data['reasons'])) : [];
+            $record->forceFill(['attention' => $left ?: null])->save();
+
+            if (isset($data['used'])) {
+                HeldChange::where('game_id', $game)->where('id', '<=', $data['used'])->delete();
+            }
+
+            $this->notificationsAbout($game)
+                ->whereNull('read_at')
+                ->when(isset($data['reasons']), fn ($query) => $query->whereIn('data->text', $data['reasons']))
+                ->update(['read_at' => now()]);
+        });
 
         if (isset($data['used'])) {
-            HeldChange::where('game_id', $game)->where('id', '<=', $data['used'])->delete();
+            // Or another admin's open page could still put them into the game.
+            $this->broadcastGame($event, $game);
         }
-
-        $this->notificationsAbout($game)->whereNull('read_at')->update(['read_at' => now()]);
 
         return response()->json(null, 204);
     }
@@ -295,9 +334,10 @@ class GamesController extends Controller
             $request->merge(['player_id' => null]);
         }
 
+        $playing = fn (Game $game) => ['required', 'integer', Rule::in([(int) $game->team_a_id, (int) $game->team_b_id])];
         $data = $request->validate([
             'type' => ['required', 'string', Rule::in(['goal', 'card', 'timeout', 'flag_catch'])],
-            'team_id' => ['required', 'integer', Rule::in([(int) $record->team_a_id, (int) $record->team_b_id])],
+            'team_id' => $playing($record),
             'player_id' => ['nullable', 'integer', 'exists:users,id'],
             'card' => ['required_if:type,card', 'nullable', 'string', Rule::in(['yellow', 'red', 'blue'])],
             'minute' => ['required', 'integer', 'min:0', 'max:120'],
@@ -327,9 +367,12 @@ class GamesController extends Controller
             throw ValidationException::withMessages(['player_id' => 'Choose a player from that team.']);
         }
 
-        $id = DB::transaction(function () use ($event, $game, $data, $entry, $record, $at, $offline) {
+        $id = DB::transaction(function () use ($request, $event, $game, $data, $entry, $record, $playing, $at, $offline) {
             // Locking the game row makes a second scorer's request wait here, so both checks see the first one's event.
-            $finished = Game::whereKey($game)->lockForUpdate()->value('finished_at') !== null;
+            $locked = Game::whereKey($game)->lockForUpdate()->firstOrFail(['team_a_id', 'team_b_id', 'finished_at']);
+            $finished = $locked->finished_at !== null;
+            // Again, as the teams may have been changed since the first check.
+            $request->validate(['team_id' => $playing($locked)]);
             $sentBefore = isset($data['client_id'])
                 ? GameEvent::where('game_id', $game)->where('client_id', $data['client_id'])->value('id')
                 : null;
@@ -459,7 +502,7 @@ class GamesController extends Controller
 
         abort_unless($record !== null && in_array((int) $record->type_id, GameEvent::CARDS, true), 404);
 
-        $clock = Game::where('id', $game)->first(['clock_run_ms', 'clock_started_ms']);
+        $clock = Game::where('id', $game)->firstOrFail(['clock_run_ms', 'clock_started_ms']);
 
         // The first release counts, and pressing it again changes nothing; one made offline wins.
         GameEvent::where('id', $record->id)
@@ -523,10 +566,6 @@ class GamesController extends Controller
     public function destroyGameEvent(Request $request, int $event, int $game, int $gameEvent): JsonResponse
     {
         $at = $this->authoriseScoring($request, $event, $game);
-        abort_unless(
-            Game::where('id', $game)->where('event_id', (string) $event)->exists(),
-            404,
-        );
 
         if ($this->shouldHold($request, $game)) {
             return $this->hold($request, $event, $game, $at, 'remove', ['id' => $gameEvent]);
@@ -640,18 +679,43 @@ class GamesController extends Controller
     {
         abort_unless(Event::where('id', $event)->exists(), 404);
         abort_unless($request->user()?->canManageEvents($event), 403);
-        abort_unless(
-            Game::where('id', $game)->where('event_id', (string) $event)->exists(),
-            404,
-        );
 
-        if (Game::where('id', $game)->whereNotNull('started_at')->exists()) {
-            throw ValidationException::withMessages(['start_time' => 'This game has started, so it can no longer be edited.']);
-        }
+        DB::transaction(function () use ($request, $event, $game) {
+            // Locked so a clock start or goal sent at the same moment can't slip in between the check and the update.
+            $record = Game::where('id', $game)
+                ->where('event_id', (string) $event)
+                ->lockForUpdate()
+                ->first(['id', 'started_at', 'finished_at']);
 
-        Game::where('id', $game)->update($this->validatedGame($request, $event, $game));
+            abort_if($record === null, 404);
+
+            // Events can be recorded without the clock ever starting.
+            if ($record->started_at !== null
+                || $record->finished_at !== null
+                || GameEvent::where('game_id', $game)->where('reverted', 0)->exists()) {
+                throw ValidationException::withMessages(['start_time' => 'This game has started, so it can no longer be edited.']);
+            }
+
+            $record->update($this->validatedGame($request, $event, $game));
+        });
 
         return response()->json($this->findGame($game));
+    }
+
+    /** Unlike the rest of a game, its stream can change at any time: a link may break, or a recording come later. */
+    public function updateStream(Request $request, int $event, int $game): JsonResponse
+    {
+        $record = Game::where('id', $game)->where('event_id', (string) $event);
+
+        abort_unless($record->exists(), 404);
+        abort_unless($request->user()?->canManageEvents($event), 403);
+
+        $data = $request->validate(['url' => ['present', ...Stream::rules()]]);
+
+        $record->update(['stream_url' => $data['url']]);
+        $this->broadcastGame($event, $game);
+
+        return response()->json(null, 204);
     }
 
     public function updateClock(Request $request, int $event, int $game): JsonResponse
@@ -696,15 +760,25 @@ class GamesController extends Controller
     /** Note who changed the game, then tell everyone watching. Call after commit. */
     private function gameChanged(Request $request, int $event, int $game): void
     {
-        GameChange::create(['game_id' => $game, 'user_id' => $request->user()->id]);
+        DB::transaction(function () use ($request, $game) {
+            // Locked so no row is left for a game deleted since it was checked: that's a 404.
+            Game::whereKey($game)->lockForUpdate()->firstOrFail(['id']);
+            GameChange::create(['game_id' => $game, 'user_id' => $request->user()->id]);
+        });
 
         $this->broadcastGame($event, $game);
     }
 
     /** Push the game's clock and score to everyone watching the event. Call after commit. */
-    private function broadcastGame(int $event, int $game): void
+    public function broadcastGame(int $event, int $game): void
     {
         $row = Game::find($game);
+
+        // Deleted since the change was saved, so there's nothing to show.
+        if ($row === null) {
+            return;
+        }
+
         $scores = GameScores::forGames([$game])[$game] ?? [];
 
         // The change is saved either way; a down websocket server only costs the live update.
@@ -729,20 +803,31 @@ class GamesController extends Controller
     {
         abort_unless($request->user()?->canManageEvents($event), 403);
 
-        $removed = DB::transaction(function () use ($event, $game) {
-            $removed = Game::where('id', $game)->where('event_id', (string) $event)->delete();
+        DB::transaction(function () use ($event, $game) {
+            // Locked so a clock start or goal sent at the same moment can't slip in between the check and the delete.
+            $record = Game::where('id', $game)
+                ->where('event_id', (string) $event)
+                ->lockForUpdate()
+                ->first(['id', 'clock_started_ms', 'finished_at']);
 
-            if ($removed > 0) {
-                GameEvent::where('game_id', $game)->delete();
-                GameChange::where('game_id', $game)->delete();
-                HeldChange::where('game_id', $game)->delete();
-                $this->notificationsAbout($game)->delete();
+            abort_if($record === null, 404);
+
+            if ($record->finished_at !== null
+                || GameEvent::where('game_id', $game)->where('reverted', 0)->exists()) {
+                throw ValidationException::withMessages(['game' => 'This game has started, so it can no longer be removed.']);
             }
 
-            return $removed;
-        });
+            // Its scorer may be offline, with goals not sent yet.
+            if ($record->clock_started_ms !== null) {
+                throw ValidationException::withMessages(['game' => "This game's clock is running. Stop it before removing the game."]);
+            }
 
-        abort_unless($removed > 0, 404);
+            $record->delete();
+            GameEvent::where('game_id', $game)->delete();
+            GameChange::where('game_id', $game)->delete();
+            HeldChange::where('game_id', $game)->delete();
+            $this->notificationsAbout($game)->delete();
+        });
 
         return response()->json(null, 204);
     }
@@ -754,30 +839,53 @@ class GamesController extends Controller
     private function validatedGame(Request $request, int $event, ?int $game = null): array
     {
         $signedUp = Rule::exists('event_teams', 'team_id')->where('event_id', $event);
+        $record = Event::where('id', $event)->first(['date_start', 'date_end', 'pitches']);
         $data = $request->validate([
             'team_a_id' => ['required', 'integer', 'different:team_b_id', $signedUp],
             'team_b_id' => ['required', 'integer', 'different:team_a_id', $signedUp],
             'start_time' => ['required', 'date'],
-            'pitch' => ['required', 'integer', 'min:1', 'max:'.(int) Event::where('id', $event)->value('pitches')],
+            'pitch' => ['required', 'integer', 'min:1', 'max:'.(int) $record->pitches],
         ], [
             'pitch.max' => 'This event only has :max pitches.',
         ]);
 
         $start = Carbon::parse($data['start_time']);
-        $taken = Game::join('teams as team_a', 'team_a.id', '=', 'games.team_a_id')
+        $firstDay = Carbon::parse(substr((string) $record->date_start, 0, 10));
+        $lastDay = Carbon::parse(substr((string) $record->date_end, 0, 10));
+
+        if ($start->toDateString() < $firstDay->toDateString() || $start->toDateString() > $lastDay->toDateString()) {
+            $dates = $firstDay->format('j F Y').($firstDay->equalTo($lastDay) ? '' : ' to '.$lastDay->format('j F Y'));
+
+            throw ValidationException::withMessages(['start_time' => "The game must be on the event's dates: {$dates}."]);
+        }
+
+        $sameSlot = Game::when($game !== null, fn ($query) => $query->where('games.id', '!=', $game))
+            // Strictly inside the window, so games exactly CLASH_MINUTES apart can follow on.
+            ->where('games.start_time', '>', $start->copy()->subMinutes(Game::CLASH_MINUTES))
+            ->where('games.start_time', '<', $start->copy()->addMinutes(Game::CLASH_MINUTES));
+        $taken = $sameSlot->clone()
+            ->join('teams as team_a', 'team_a.id', '=', 'games.team_a_id')
             ->join('teams as team_b', 'team_b.id', '=', 'games.team_b_id')
             ->where('games.event_id', (string) $event)
             ->where('games.pitch', (int) $data['pitch'])
-            ->when($game !== null, fn ($query) => $query->where('games.id', '!=', $game))
-            // Strictly inside the window, so games exactly CLASH_MINUTES apart can follow on.
-            ->where('games.start_time', '>', $start->copy()->subMinutes(Game::CLASH_MINUTES))
-            ->where('games.start_time', '<', $start->copy()->addMinutes(Game::CLASH_MINUTES))
             ->first(['games.start_time', 'team_a.name as team_a_name', 'team_b.name as team_b_name']);
 
         if ($taken !== null) {
             throw ValidationException::withMessages([
                 'pitch' => ["Pitch {$data['pitch']} already has {$taken->team_a_name} v {$taken->team_b_name} at ".Carbon::parse($taken->start_time)->format('H:i').'.'],
             ]);
+        }
+
+        foreach (['team_a_id', 'team_b_id'] as $field) {
+            $team = (int) $data[$field];
+            // At any event: a team can't be in two places.
+            $busy = $sameSlot->clone()->whereAny(['team_a_id', 'team_b_id'], $team)->value('start_time');
+
+            if ($busy !== null) {
+                throw ValidationException::withMessages([
+                    $field => Team::where('id', $team)->value('name').' already has a game at '.Carbon::parse($busy)->format('H:i').'.',
+                ]);
+            }
         }
 
         return [
@@ -957,6 +1065,7 @@ class GamesController extends Controller
                 'games.timekeeper_code',
                 'games.timekeeper_id',
                 'games.attention',
+                'games.stream_url',
                 'team_a.id as team_a_id',
                 'team_a.name as team_a_name',
                 'club_a.name as club_a_name',

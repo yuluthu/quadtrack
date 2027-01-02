@@ -2,8 +2,11 @@
 
 namespace Tests\Feature;
 
+use App\Events\GameUpdated;
 use App\Models\Event;
 use App\Models\Game;
+use App\Models\GameChange;
+use App\Models\GameEvent;
 use App\Models\Role;
 use App\Models\Team;
 use App\Models\User;
@@ -11,6 +14,7 @@ use App\Models\UserRole;
 use App\Notifications\GameNeedsAttention;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Event as Events;
 use Tests\TestCase;
 
 class OfflineScoringTest extends TestCase
@@ -251,6 +255,9 @@ class OfflineScoringTest extends TestCase
         $this->actingAs($this->siteAdmin)->postJson("/api/events/{$this->event->id}/games/{$other->id}/events", ['type' => 'goal', 'team_id' => $this->home->id, 'minute' => 5, 'second' => 0])->assertCreated();
         $this->eventAdmin->notify(new GameNeedsAttention($this->event->id, $other->id, 'Home v Away', 'Check it.'));
         $this->record($this->sam, ['client_id' => $this->deviceId(1), 'seen' => $this->finishWhileSamIsOffline(), 'playing' => true])->assertAccepted();
+        // Only a game with no result can be deleted, so take back the catch that finished it.
+        GameEvent::where('game_id', $this->game->id)->update(['reverted' => 1]);
+        $this->game->forceFill(['finished_at' => null])->save();
 
         $this->actingAs($this->siteAdmin)->deleteJson($this->url())->assertNoContent();
 
@@ -321,9 +328,15 @@ class OfflineScoringTest extends TestCase
     public function test_changes_refused_from_a_former_timekeeper_are_flagged(): void
     {
         $this->actingAs($this->siteAdmin)->deleteJson($this->url('/timekeeper'))->assertNoContent();
+        $changes = GameChange::count();
+        Events::fake([GameUpdated::class]);
 
         $this->record($this->sam, ['client_id' => $this->deviceId(1), 'seen' => 99])->assertForbidden();
+        $this->record($this->sam, ['client_id' => $this->deviceId(1), 'seen' => 99])->assertForbidden();
 
+        // Open pages are told of the new flag, once.
+        Events::assertDispatchedTimes(GameUpdated::class, 1);
+        $this->assertSame($changes, GameChange::count());
         $this->assertStringContainsString('not accepted', $this->flags()[0]);
         $this->assertSame(1, $this->eventAdmin->notifications()->count());
     }
@@ -365,10 +378,11 @@ class OfflineScoringTest extends TestCase
             ->assertJsonPath('0.url', "/events/{$this->event->id}/games/{$this->game->id}")
             ->assertJsonPath('0.read', false);
 
-        $this->withoutVite()->get('/notifications')->assertInertia(fn ($page) => $page->component('notifications')->where('unreadNotifications', 1));
+        // Pages use the web guard; the API calls above leave Sanctum's as the default, which a real request wouldn't.
+        $this->withoutVite()->actingAs($this->eventAdmin, 'web')->get('/notifications')->assertInertia(fn ($page) => $page->component('notifications')->where('unreadNotifications', 1));
         $this->postJson('/api/notifications/read')->assertNoContent();
         $this->getJson('/api/notifications')->assertJsonPath('0.read', true);
-        $this->get('/notifications')->assertInertia(fn ($page) => $page->where('unreadNotifications', 0));
+        $this->actingAs($this->eventAdmin, 'web')->get('/notifications')->assertInertia(fn ($page) => $page->where('unreadNotifications', 0));
     }
 
     public function test_guests_have_no_notifications(): void

@@ -1,5 +1,5 @@
 import { Link, useForm } from '@inertiajs/react';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import { api } from '@/api/client';
 import { ClubMark } from '@/components/club-mark';
@@ -13,6 +13,7 @@ import {
 } from '@/components/game-clock';
 import type { GameClockState, LiveGame } from '@/components/game-clock';
 import InputError from '@/components/input-error';
+import { LoadError, useLoadError } from '@/components/load-error';
 import { Page } from '@/components/page';
 import { PillButton } from '@/components/pill-button';
 import { Tabs } from '@/components/tabs';
@@ -35,6 +36,8 @@ type EventInfo = {
     date_end: string;
     pitches: number;
     timeouts: number;
+    // Stream links by pitch number; only sent to admins.
+    streams: Record<string, string> | null;
 };
 
 type Person = { id: number; name: string };
@@ -44,6 +47,8 @@ type EventAdmin = Person & { team: string | null; global_role: string | null };
 
 /** Someone who could be made an event admin; team is their team at this event. */
 type AdminChoice = Person & {
+    // Only sent to site admins.
+    email: string | null;
     team: string | null;
     club: string | null;
     past_admin: boolean;
@@ -186,6 +191,7 @@ export default function EventShow({ eventId }: { eventId: number }) {
         pitches: '1',
         timeouts: '1',
         logo: '',
+        streams: {} as Record<string, string>,
     });
     const [availableTeams, setAvailableTeams] = useState<AvailableTeam[]>([]);
     const [games, setGames] = useState<Game[]>([]);
@@ -207,35 +213,46 @@ export default function EventShow({ eventId }: { eventId: number }) {
         pitch: '1',
     });
 
+    const [loadError, trackLoad] = useLoadError('This event');
+    const [statsError, trackStats] = useLoadError('The stats');
+
     function loadEvent() {
-        return api<{
-            event: EventInfo;
-            teams: SignedUpTeam[];
-            canEdit: boolean;
-            canAddTeams: boolean;
-            canAddGames: boolean;
-            availableTeams: AvailableTeam[];
-            games: Game[];
-            rosters: Roster[];
-            canAssignAdmins: boolean;
-            admins: EventAdmin[];
-            adminChoices: AdminChoice[];
-        }>(`/api/events/${eventId}`).then((data) => {
-            setEvent(data.event);
-            setTeams(data.teams);
-            setCanEdit(data.canEdit);
-            setCanAddTeams(data.canAddTeams);
-            setCanAddGames(data.canAddGames);
-            setAvailableTeams(data.availableTeams);
-            setGames(data.games);
-            setGamesLoadedAt(Date.now());
-            setRosters(data.rosters);
-            setCanAssignAdmins(data.canAssignAdmins);
-            setAdmins(data.admins);
-            setAdminChoices(data.adminChoices);
-            add.setData('team_id', '');
-        });
+        return trackLoad(
+            api<{
+                event: EventInfo;
+                teams: SignedUpTeam[];
+                canEdit: boolean;
+                canAddTeams: boolean;
+                canAddGames: boolean;
+                availableTeams: AvailableTeam[];
+                games: Game[];
+                rosters: Roster[];
+                canAssignAdmins: boolean;
+                admins: EventAdmin[];
+                adminChoices: AdminChoice[];
+            }>(`/api/events/${eventId}`).then((data) => {
+                setEvent(data.event);
+                setTeams(data.teams);
+                setCanEdit(data.canEdit);
+                setCanAddTeams(data.canAddTeams);
+                setCanAddGames(data.canAddGames);
+                setAvailableTeams(data.availableTeams);
+                setGames(data.games);
+                setGamesLoadedAt(Date.now());
+                setRosters(data.rosters);
+                setCanAssignAdmins(data.canAssignAdmins);
+                setAdmins(data.admins);
+                setAdminChoices(data.adminChoices);
+                add.setData('team_id', '');
+            }),
+        );
     }
+
+    // The form's own number, so a pitch being added can have its stream set in the same save.
+    const streamPitches = Array.from(
+        { length: Math.min(Number(details.data.pitches) || 0, 50) },
+        (_, i) => i + 1,
+    );
 
     const gameStartValue =
         gameStartOverride ?? (event ? defaultGameStart(event.date_start) : '');
@@ -245,8 +262,10 @@ export default function EventShow({ eventId }: { eventId: number }) {
             return;
         }
 
-        api<EventStats>(`/api/events/${eventId}/stats`).then(setStats);
-    }, [tab, eventId]);
+        trackStats(
+            api<EventStats>(`/api/events/${eventId}/stats`).then(setStats),
+        );
+    }, [tab, eventId, trackStats]);
 
     useReloadOnConnect(loadEvent);
 
@@ -334,6 +353,7 @@ export default function EventShow({ eventId }: { eventId: number }) {
             pitches: String(event.pitches),
             timeouts: String(event.timeouts),
             logo: '',
+            streams: event.streams ?? {},
         });
         details.clearErrors();
         setLogo(null);
@@ -362,6 +382,13 @@ export default function EventShow({ eventId }: { eventId: number }) {
             body.append('pitches', details.data.pitches);
             body.append('timeouts', details.data.timeouts);
 
+            for (const pitch of streamPitches) {
+                body.append(
+                    `streams[${pitch}]`,
+                    details.data.streams[pitch] ?? '',
+                );
+            }
+
             if (logo) {
                 body.append('logo', logo);
             }
@@ -389,6 +416,7 @@ export default function EventShow({ eventId }: { eventId: number }) {
             >
                 All events
             </Link>
+            <LoadError message={loadError} />
             {event && (
                 <>
                     <h1 className="mt-2 text-4xl font-semibold tracking-tight">
@@ -406,7 +434,12 @@ export default function EventShow({ eventId }: { eventId: number }) {
                             onChanged={setRosters}
                         />
                     ) : tab === 'stats' ? (
-                        <Stats stats={stats} />
+                        <>
+                            <LoadError message={statsError} />
+                            {(stats !== null || statsError === null) && (
+                                <Stats stats={stats} />
+                            )}
+                        </>
                     ) : tab === 'officials' ? (
                         <EventOfficials eventId={eventId} />
                     ) : tab === 'staff' ? (
@@ -622,6 +655,56 @@ export default function EventShow({ eventId }: { eventId: number }) {
                                                 className="mt-2"
                                             />
                                         </div>
+                                        <fieldset className="grid gap-3">
+                                            <legend className="text-sm text-[var(--tl-faded)]">
+                                                Streams (YouTube or Twitch
+                                                links, optional)
+                                            </legend>
+                                            {streamPitches.map((pitch) => (
+                                                <div key={pitch}>
+                                                    <div className="flex items-center gap-3">
+                                                        <span className="w-16 shrink-0 text-sm">
+                                                            Pitch {pitch}
+                                                        </span>
+                                                        <input
+                                                            value={
+                                                                details.data
+                                                                    .streams[
+                                                                    pitch
+                                                                ] ?? ''
+                                                            }
+                                                            onChange={(e) =>
+                                                                details.setData(
+                                                                    'streams',
+                                                                    {
+                                                                        ...details
+                                                                            .data
+                                                                            .streams,
+                                                                        [pitch]:
+                                                                            e
+                                                                                .target
+                                                                                .value,
+                                                                    },
+                                                                )
+                                                            }
+                                                            inputMode="url"
+                                                            autoComplete="off"
+                                                            maxLength={500}
+                                                            aria-label={`Pitch ${pitch} stream link`}
+                                                            className={`${fieldClass} min-w-0 flex-1`}
+                                                        />
+                                                    </div>
+                                                    <InputError
+                                                        message={
+                                                            details.errors[
+                                                                `streams.${pitch}`
+                                                            ]
+                                                        }
+                                                        className="mt-2"
+                                                    />
+                                                </div>
+                                            ))}
+                                        </fieldset>
                                     </div>
                                 </form>
                             ) : (
@@ -1027,6 +1110,7 @@ function EventAdmins({
                             person.name,
                             person.team,
                             person.club,
+                            person.email,
                         ]}
                         renderPerson={(person) => (
                             <>
@@ -1042,6 +1126,11 @@ function EventAdmins({
                                             .join(' · ')}
                                     </span>
                                 </p>
+                                {person.email && (
+                                    <p className="text-sm break-words text-[var(--tl-faded)]">
+                                        {person.email}
+                                    </p>
+                                )}
                                 {person.global_role && (
                                     <p className="text-sm text-[var(--tl-faded)]">
                                         {person.global_role}
@@ -1058,7 +1147,11 @@ function EventAdmins({
                     />
                 </div>
             )}
-            {error && <p className="mt-2 text-sm text-red-200">{error}</p>}
+            {error && (
+                <p role="alert" className="mt-2 text-sm text-red-200">
+                    {error}
+                </p>
+            )}
             {admins.length === 0 ? (
                 <p className="mt-4 text-sm text-[var(--tl-faded)]">
                     No admins for this event only.
@@ -1211,9 +1304,10 @@ function PlayerStatList({
                                 className="flex items-center justify-between gap-3 py-3"
                             >
                                 <span className="flex min-w-0 items-center gap-3">
-                                    <ClubLogo
+                                    <ClubMark
                                         logo={player.club_logo}
                                         name={player.team_name ?? player.name}
+                                        size="sm"
                                     />
                                     <span className="truncate">
                                         {player.name}
@@ -1260,9 +1354,10 @@ function TeamStats({ teams }: { teams: StatTeam[] | null }) {
                             className="flex items-center justify-between gap-3 py-3"
                         >
                             <span className="flex min-w-0 items-center gap-3">
-                                <ClubLogo
+                                <ClubMark
                                     logo={team.club_logo}
                                     name={team.name}
+                                    size="sm"
                                 />
                                 <span className="truncate">{team.name}</span>
                             </span>
@@ -1279,26 +1374,6 @@ function TeamStats({ teams }: { teams: StatTeam[] | null }) {
                 </ul>
             )}
         </section>
-    );
-}
-
-function ClubLogo({ logo, name }: { logo: string | null; name: string }) {
-    if (!logo) {
-        return (
-            <span className="grid size-10 shrink-0 place-items-center rounded-xl bg-ink/10 text-sm font-semibold">
-                {name.slice(0, 1)}
-            </span>
-        );
-    }
-
-    return (
-        <span className="grid size-10 max-h-10 min-h-10 max-w-10 min-w-10 shrink-0 place-items-center overflow-hidden rounded-xl">
-            <img
-                src={logo}
-                alt=""
-                className="h-full max-h-full w-full max-w-full object-contain"
-            />
-        </span>
     );
 }
 
@@ -1386,10 +1461,11 @@ function RosterCard({
             );
         } catch (error) {
             setPlayerError(
-                `${player.name}: ${errorMessage(
+                errorMessage(
                     error,
                     'the shirt number could not be saved.',
-                )}`,
+                    player.name,
+                ),
             );
         }
     }
@@ -1406,7 +1482,7 @@ function RosterCard({
             );
         } catch (error) {
             setPlayerError(
-                `${player.name}: ${errorMessage(error, 'could not be removed.')}`,
+                errorMessage(error, 'could not be removed.', player.name),
             );
         }
     }
@@ -1416,13 +1492,11 @@ function RosterCard({
             <div className="shrink-0">
                 <div className="flex items-center gap-3">
                     {roster.club_logo && (
-                        <span className="grid size-10 max-h-10 min-h-10 max-w-10 min-w-10 shrink-0 place-items-center overflow-hidden rounded-xl">
-                            <img
-                                src={roster.club_logo}
-                                alt=""
-                                className="h-full max-h-full w-full max-w-full object-contain"
-                            />
-                        </span>
+                        <ClubMark
+                            logo={roster.club_logo}
+                            name={roster.team_name}
+                            size="sm"
+                        />
                     )}
                     <div className="min-w-0">
                         <h2 className="text-lg font-semibold">
@@ -1488,7 +1562,11 @@ function RosterCard({
                     </form>
                 )}
             </div>
-            <InputError message={playerError ?? undefined} className="mt-4" />
+            <InputError
+                role="alert"
+                message={playerError ?? undefined}
+                className="mt-4"
+            />
             {roster.players.length === 0 ? (
                 <p className="mt-4 text-sm text-[var(--tl-faded)]">
                     No players on this roster yet.
@@ -1572,10 +1650,18 @@ function GameTile({
 }) {
     const [editingGame, setEditingGame] = useState(false);
     const [savingGame, setSavingGame] = useState(false);
+    const [confirming, setConfirming] = useState(false);
     const [removeError, setRemoveError] = useState<string | null>(null);
+    const removeButton = useRef<HTMLButtonElement>(null);
     const shown = newestClock(game.clock, game.started, loadedAt, live);
     // A live update beats the last load only if it arrived after it.
     const score = live && live.since > loadedAt ? live : game;
+    const canRemove =
+        !shown.started ||
+        (!score.finished &&
+            score.team_a_score === 0 &&
+            score.team_b_score === 0 &&
+            score.flag_catch_team_id === null);
     const form = useForm({
         team_a_id: String(game.team_a.id),
         team_b_id: String(game.team_b.id),
@@ -1583,6 +1669,7 @@ function GameTile({
         pitch: String(game.pitch),
     });
     const [date, time] = game.start_time.split('T');
+    const gameName = `${game.team_a.name} v ${game.team_b.name}`;
 
     async function save(e: FormEvent) {
         e.preventDefault();
@@ -1612,6 +1699,7 @@ function GameTile({
             });
             onRemoved();
         } catch (error) {
+            setConfirming(false);
             setRemoveError(
                 errorMessage(error, 'That game could not be removed.'),
             );
@@ -1755,24 +1843,56 @@ function GameTile({
                             {score.finished && 'Finished'}
                         </p>
                     </Link>
-                    {canEdit && (
+                    {/* A started game can't be edited, only removed while nothing has happened in it; the server checks the rest. */}
+                    {canEdit && canRemove && (
                         <div className="flex justify-center gap-2 px-5 pb-5">
-                            {/* A started game is locked; the server refuses edits too. */}
-                            {!shown.started && (
+                            {/* The same buttons change their labels, so keyboard focus is kept. */}
+                            {(confirming || !shown.started) && (
                                 <PillButton
-                                    onClick={() => setEditingGame(true)}
+                                    onClick={() => {
+                                        if (!confirming) {
+                                            setEditingGame(true);
+
+                                            return;
+                                        }
+
+                                        setConfirming(false);
+
+                                        // This button goes, as a started game has no Edit.
+                                        if (shown.started) {
+                                            removeButton.current?.focus();
+                                        }
+                                    }}
+                                    aria-label={
+                                        confirming
+                                            ? `Cancel removing ${gameName}`
+                                            : `Edit ${gameName}`
+                                    }
                                     variant="outline"
                                     small
                                 >
-                                    Edit
+                                    {confirming ? 'Cancel' : 'Edit'}
                                 </PillButton>
                             )}
-                            <PillButton onClick={remove} variant="danger" small>
-                                Remove
+                            <PillButton
+                                ref={removeButton}
+                                onClick={() =>
+                                    confirming ? remove() : setConfirming(true)
+                                }
+                                aria-label={
+                                    confirming
+                                        ? `Confirm removing ${gameName}`
+                                        : `Remove ${gameName}`
+                                }
+                                variant={confirming ? 'danger' : 'outline'}
+                                small
+                            >
+                                {confirming ? 'Confirm' : 'Remove'}
                             </PillButton>
                         </div>
                     )}
                     <InputError
+                        role="alert"
                         message={removeError ?? undefined}
                         className="px-5 pb-5 text-center"
                     />

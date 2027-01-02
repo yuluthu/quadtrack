@@ -4,6 +4,8 @@ namespace App\Http\Controllers;
 
 use App\Models\Club;
 use App\Models\ClubUser;
+use App\Models\Event;
+use App\Models\EventRoster;
 use App\Models\Role;
 use App\Models\Team;
 use App\Models\User;
@@ -64,6 +66,10 @@ class ClubsController extends Controller
             throw ValidationException::withMessages(['name' => 'A team with that name already exists.']);
         }
 
+        if ($data['admin_id'] !== null && ClubUser::where('user_id', $data['admin_id'])->exists()) {
+            throw ValidationException::withMessages(['admin_id' => 'That player is already associated with a club.']);
+        }
+
         $clubId = DB::transaction(function () use ($request, $data) {
             $clubId = Club::create([
                 'name' => $data['name'],
@@ -76,6 +82,10 @@ class ClubsController extends Controller
             if ($data['admin_id'] !== null) {
                 UserRole::create([
                     'role_id' => Role::CLUB_ADMIN,
+                    'club_id' => $clubId,
+                    'user_id' => $data['admin_id'],
+                ]);
+                ClubUser::create([
                     'club_id' => $clubId,
                     'user_id' => $data['admin_id'],
                 ]);
@@ -106,14 +116,19 @@ class ClubsController extends Controller
         abort_unless(ClubAccess::allows($request->user(), $club), 403);
 
         $data = $this->validatedClub($request, $club);
+        $logo = Logo::store($request, 'clubs');
 
         Club::where('id', $club)->update([
             'name' => $data['name'],
-            'logo' => Logo::replace($request, 'clubs', $record->logo),
+            'logo' => $logo ?? $record->logo,
             'club_type' => $data['club_type'],
             'location' => $data['location'],
             'active' => $data['active'],
         ]);
+
+        if ($logo !== null) {
+            Logo::delete($record->logo);
+        }
 
         return response()->json(null, 204);
     }
@@ -175,13 +190,20 @@ class ClubsController extends Controller
         abort_unless(Club::where('id', $club)->exists(), 404);
         abort_unless(ClubAccess::allows($request->user(), $club), 403);
 
-        $removed = ClubUser::where('club_id', $club)
-            ->where('user_id', $user)
-            ->delete();
+        DB::transaction(function () use ($club, $user) {
+            $removed = ClubUser::where('club_id', $club)
+                ->where('user_id', $user)
+                ->delete();
 
-        abort_unless($removed > 0, 404);
+            abort_unless($removed > 0, 404);
 
-        UserRole::where('role_id', Role::CLUB_ADMIN)->where('club_id', $club)->where('user_id', $user)->delete();
+            UserRole::where('role_id', Role::CLUB_ADMIN)->where('club_id', $club)->where('user_id', $user)->delete();
+            // Or their next club couldn't sign them up. Events that have started keep who played for whom.
+            EventRoster::where('user_id', $user)
+                ->whereIn('team_id', Team::where('club_id', $club)->select('id'))
+                ->whereIn('event_id', Event::whereDate('date_start', '>', today())->select('id'))
+                ->delete();
+        });
 
         return response()->json(null, 204);
     }
@@ -290,15 +312,16 @@ class ClubsController extends Controller
     }
 
     /**
-     * @return Collection<int, array{id: int, name: string}>
+     * @return Collection<int, array{id: int, name: string, email: string|null}>
      */
     private function adminChoices()
     {
         return User::orderBy('name')
-            ->get(['id', 'name'])
+            ->get(['id', 'name', 'email'])
             ->map(fn ($person) => [
                 'id' => (int) $person->id,
                 'name' => $person->name,
+                'email' => $person->email,
             ])
             ->values();
     }

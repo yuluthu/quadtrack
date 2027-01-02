@@ -4,6 +4,7 @@ import type { FormEvent } from 'react';
 import { api } from '@/api/client';
 import { FormError } from '@/components/form-error';
 import InputError from '@/components/input-error';
+import { LoadError, useLoadError } from '@/components/load-error';
 import { Page } from '@/components/page';
 import { PillButton } from '@/components/pill-button';
 import { clubTypeLabel, clubTypeOptions } from '@/lib/club-types';
@@ -27,7 +28,7 @@ export default function ClubsIndex() {
     const [locations, setLocations] = useState<string[]>([]);
     const [canAssignAdmin, setCanAssignAdmin] = useState(false);
     const [adminChoices, setAdminChoices] = useState<
-        { id: number; name: string }[]
+        { id: number; name: string; email: string | null }[]
     >([]);
     const [saving, setSaving] = useState(false);
     const [logo, setLogo] = useState<File | null>(null);
@@ -41,22 +42,31 @@ export default function ClubsIndex() {
         admin_id: '',
     });
 
+    const [loadError, trackLoad] = useLoadError('The clubs');
+
     function loadClubs() {
-        api<{
-            clubs: Club[];
-            locations: string[];
-            canAssignAdmin: boolean;
-            adminChoices: { id: number; name: string }[];
-        }>('/api/clubs').then((data) => {
-            setClubs(data.clubs);
-            setLocations(data.locations);
-            setCanAssignAdmin(data.canAssignAdmin);
-            setAdminChoices(data.adminChoices);
-        });
+        return trackLoad(
+            api<{
+                clubs: Club[];
+                locations: string[];
+                canAssignAdmin: boolean;
+                adminChoices: {
+                    id: number;
+                    name: string;
+                    email: string | null;
+                }[];
+            }>('/api/clubs').then((data) => {
+                setClubs(data.clubs);
+                setLocations(data.locations);
+                setCanAssignAdmin(data.canAssignAdmin);
+                setAdminChoices(data.adminChoices);
+            }),
+        );
     }
 
     useEffect(() => {
         loadClubs();
+        // eslint-disable-next-line react-hooks/exhaustive-deps
     }, []);
 
     async function createClub(event: FormEvent) {
@@ -96,6 +106,7 @@ export default function ClubsIndex() {
             <h1 className="mt-2 text-4xl font-semibold tracking-tight">
                 Clubs
             </h1>
+            <LoadError message={loadError} />
 
             {siteAdmin && (
                 <form
@@ -222,7 +233,9 @@ export default function ClubsIndex() {
                                 <option value="">Please select</option>
                                 {adminChoices.map((person) => (
                                     <option key={person.id} value={person.id}>
-                                        {person.name}
+                                        {person.email
+                                            ? `${person.name} (${person.email})`
+                                            : person.name}
                                     </option>
                                 ))}
                             </select>

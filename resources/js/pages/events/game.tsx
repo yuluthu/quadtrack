@@ -31,6 +31,8 @@ import {
 import type { GameClockState } from '@/components/game-clock';
 import { GameOfficials } from '@/components/game-officials';
 import { PillButton } from '@/components/pill-button';
+import { StreamLink } from '@/components/stream-link';
+import type { StreamLinks } from '@/components/stream-link';
 import { Tabs } from '@/components/tabs';
 import {
     cancelledCards,
@@ -214,9 +216,12 @@ function gameEventLabel(gameEvent: GameEvent): string {
 export default function EventGame({
     eventId,
     gameId,
+    watching = false,
 }: {
     eventId: number;
     gameId: number;
+    // The stream's page: the same live game under a player, with nothing to score or manage.
+    watching?: boolean;
 }) {
     const [eventName, setEventName] = useState('Event');
     // Timeouts each team gets per game at this event.
@@ -242,6 +247,12 @@ export default function EventGame({
     const [sentToAdmins, setSentToAdmins] = useState(false);
     // An admin is looking at the game as it would be with the held changes.
     const [reopened, setReopened] = useState(false);
+    // Waiting for a second press to throw the held changes away, up to this one: any later one asks again.
+    const [discarding, setDiscarding] = useState<number | null>(null);
+    // The player's address; null while there's nothing to watch.
+    const [stream, setStream] = useState<string | null>(null);
+    // Admins only.
+    const [streamLinks, setStreamLinks] = useState<StreamLinks | null>(null);
     const [pageError, setPageError] = useState<string | null>(null);
     const [loadError, setLoadError] = useState<string | null>(null);
     const [adminError, setAdminError] = useState<string | null>(null);
@@ -290,10 +301,11 @@ export default function EventGame({
         // Per user, so someone else signing in on this device doesn't send them as their own.
         `scoring-${userId ?? 'guest'}-${gameId}`,
         async () => {
-            const data = await keepTrying(loadGame, () => {});
+            // Null when the server refuses, as for a deleted game.
+            const data = await keepTrying(loadGame, () => {}).catch(() => null);
 
             // Someone else's goal may have ended the game before the one just sent.
-            if (data.canEdit && data.game.finished) {
+            if (data?.canEdit && data.game.finished) {
                 scoring.pause();
             }
         },
@@ -314,7 +326,9 @@ export default function EventGame({
               }
             : scoring;
     // A reopened game is only for looking at: the buttons change the real one.
-    const canEdit = canScore && !draft;
+    const canEdit = canScore && !draft && !watching;
+    const needsChecking =
+        !watching && ((attention?.length ?? 0) > 0 || held.length > 0);
     const outcome = gameOutcome(gameEvents);
     const game = loaded && {
         ...loaded,
@@ -347,6 +361,8 @@ export default function EventGame({
             event: { id: number; name: string; timeouts: number };
             game: Game;
             targetScore: number | null;
+            stream: string | null;
+            streamLinks: StreamLinks | null;
             canEdit: boolean;
             canClaim: boolean;
             timekeeper: { code: string; name: string | null } | null;
@@ -383,6 +399,8 @@ export default function EventGame({
             setLastHeld(data.held?.at(-1)?.held_id ?? 0);
             setSentToAdmins(data.sentToAdmins);
             setLoadedTarget(data.targetScore);
+            setStream(data.stream);
+            setStreamLinks(data.streamLinks);
             setAttention(data.attention);
             setCanScore(data.canEdit);
             setCanClaim(data.canClaim);
@@ -393,15 +411,39 @@ export default function EventGame({
         });
     }
 
+    const lastReload = useRef(0);
+
+    /**
+     * Loads the game again, trying until there's a signal. Never fails, so a save before it can't look
+     * failed, and never asks for a page refresh: without a signal that would lose the page.
+     */
+    async function reload() {
+        const reloadId = ++lastReload.current;
+
+        try {
+            await keepTrying(
+                async () => {
+                    // A newer reload has taken over, so they don't pile up while offline.
+                    if (reloadId === lastReload.current) {
+                        await loadGame();
+                    }
+                },
+                () => {},
+            );
+        } catch {
+            // Refused, as for a deleted game: what's on screen stays.
+        }
+    }
+
     // Reload on any change from any scorer's screen (including this one's echo):
     // the update carries the clock but not the event list the score is counted from.
     useGameUpdates(`events.${eventId}`, (update) => {
         if (update.game_id === gameId) {
-            loadGame();
+            reload();
         }
     });
 
-    useReloadOnConnect(loadGame);
+    useReloadOnConnect(reload);
 
     useEffect(() => {
         loadGame().catch((error: unknown) =>
@@ -486,7 +528,8 @@ export default function EventGame({
                 body: { code },
             });
             setCode('');
-            await loadGame();
+            // Claimed, so trying the code again would only be refused.
+            setCanClaim(false);
             // Anything refused while someone else could hold the game can be sent now.
             scoring.retry();
         } catch (error) {
@@ -497,9 +540,10 @@ export default function EventGame({
                       ? error.errors.code
                       : 'That code could not be checked. Please try again.',
             );
-            // Someone else may have taken the game meanwhile; that hides the box.
-            loadGame();
         }
+
+        // Shows the scoring buttons, or hides the box if someone else has taken the game meanwhile.
+        reload();
     }
 
     /** Something an admin pressed above the game: what went wrong is shown there too. */
@@ -521,31 +565,62 @@ export default function EventGame({
     const unlockGame = () =>
         adminAction(async () => {
             await api(`${url}/timekeeper`, { method: 'DELETE' });
-            await loadGame();
+            reload();
         });
 
     const markChecked = () =>
         adminAction(async () => {
-            await api(`${url}/attention`, { method: 'DELETE' });
-            setAttention([]);
+            await api(`${url}/attention`, {
+                method: 'DELETE',
+                body: { reasons: attention ?? [] },
+            });
+            // Another reason may have been added since the page was loaded.
+            reload();
         });
 
     const reopenGame = () =>
         adminAction(async () => {
             // More may have arrived since the page was loaded.
             await loadGame();
+            setDiscarding(null);
             setReopened(true);
+        });
+
+    const clearHeldChanges = () =>
+        api(`${url}/attention`, {
+            method: 'DELETE',
+            body: { used: lastHeld, reasons: attention ?? [] },
         });
 
     const acceptHeldChanges = () =>
         adminAction(async () => {
             setReopened(false);
-            await scoring.adopt(held);
-            await api(`${url}/attention`, {
-                method: 'DELETE',
-                body: { used: lastHeld },
-            });
-            await loadGame();
+
+            if (!(await scoring.adopt(held, clearHeldChanges))) {
+                setAdminError(
+                    'Not all of these changes were saved. They are still kept, so you can reopen the game to try again or throw them away.',
+                );
+
+                return;
+            }
+
+            reload();
+        });
+
+    const discardHeldChanges = () =>
+        adminAction(async () => {
+            setDiscarding(null);
+
+            if (!(await scoring.discardHeld(clearHeldChanges))) {
+                setAdminError(
+                    'Changes to this game are still waiting on this device: see below. Once they have been sent or thrown away, try again.',
+                );
+
+                return;
+            }
+
+            setReopened(false);
+            reload();
         });
 
     const [date, time] = (game?.start_time ?? 'T').split('T');
@@ -809,20 +884,11 @@ export default function EventGame({
                             className={`flex items-center justify-between gap-2 ${released ? 'line-through opacity-60' : ''}`}
                         >
                             <span className="shrink-0 sm:hidden">
-                                {side.club_logo ? (
-                                    <img
-                                        src={side.club_logo}
-                                        alt=""
-                                        className="size-6 rounded-md object-contain"
-                                    />
-                                ) : (
-                                    <span className="grid size-6 place-items-center rounded-md bg-ink/10 text-xs font-semibold text-[var(--tl-text)]">
-                                        {(side.club_name ?? side.name).slice(
-                                            0,
-                                            1,
-                                        )}
-                                    </span>
-                                )}
+                                <ClubMark
+                                    logo={side.club_logo}
+                                    name={side.club_name ?? side.name}
+                                    size="xs"
+                                />
                             </span>
                             {releasing === card.id && !released ? (
                                 <span className="font-semibold">Confirm?</span>
@@ -992,11 +1058,26 @@ export default function EventGame({
                     >
                         <Link
                             href={eventShow(eventId)}
-                            className="text-sm text-[var(--tl-primary)] hover:text-ink"
+                            className="mr-auto text-sm text-[var(--tl-primary)] hover:text-ink"
                         >
                             {eventName}
                         </Link>
-                        {timekeeper && (
+                        {(watching || stream) && (
+                            <Link
+                                href={`/events/${eventId}/games/${gameId}${watching ? '' : '/stream'}`}
+                                className="text-sm font-semibold text-[var(--tl-primary)] hover:text-ink"
+                            >
+                                {watching ? 'Back to game' : 'View stream'}
+                            </Link>
+                        )}
+                        {!watching && streamLinks && (
+                            <StreamLink
+                                url={url}
+                                links={streamLinks}
+                                onSaved={reload}
+                            />
+                        )}
+                        {!watching && timekeeper && (
                             <p className="flex flex-wrap items-center gap-2 text-xs text-[var(--tl-faded)]">
                                 <span>
                                     Code{' '}
@@ -1024,8 +1105,7 @@ export default function EventGame({
                             </p>
                         )}
                     </div>
-                    {((attention && attention.length > 0) ||
-                        held.length > 0) && (
+                    {needsChecking && (
                         <section className="mt-6 rounded-2xl border border-amber-300/50 p-5">
                             <h2 className="font-semibold">
                                 {draft
@@ -1034,20 +1114,22 @@ export default function EventGame({
                                       ? 'This game needs checking'
                                       : 'Scored offline after the end'}
                             </h2>
-                            {draft ? (
+                            {draft && (
                                 <p className="mt-2 text-sm" role="status">
                                     The score, clock and events below include
                                     what was sent by the device that was
                                     offline. Everyone else still sees the
-                                    finished game.
+                                    finished game. Throwing these changes away
+                                    deletes them for good; anything already
+                                    saved stays in the game.
                                 </p>
-                            ) : (
-                                <ul className="mt-2 list-disc space-y-1 pl-5 text-sm">
-                                    {attention?.map((reason) => (
-                                        <li key={reason}>{reason}</li>
-                                    ))}
-                                </ul>
                             )}
+                            {/* Reopened too: using that version, or throwing it away, marks every reason listed here as checked. */}
+                            <ul className="mt-2 list-disc space-y-1 pl-5 text-sm">
+                                {attention?.map((reason) => (
+                                    <li key={reason}>{reason}</li>
+                                ))}
+                            </ul>
                             <div className="mt-3 flex flex-wrap gap-2">
                                 {draft && (
                                     <PillButton
@@ -1070,6 +1152,21 @@ export default function EventGame({
                                         {draft
                                             ? 'Back to the finished game'
                                             : 'Reopen game'}
+                                    </PillButton>
+                                )}
+                                {draft && (
+                                    <PillButton
+                                        onClick={() =>
+                                            discarding === lastHeld
+                                                ? discardHeldChanges()
+                                                : setDiscarding(lastHeld)
+                                        }
+                                        variant="danger"
+                                        small
+                                    >
+                                        {discarding === lastHeld
+                                            ? 'Confirm: throw away'
+                                            : 'Throw away'}
                                     </PillButton>
                                 )}
                                 {!draft &&
@@ -1103,6 +1200,28 @@ export default function EventGame({
                         onSelect={setTab}
                         className={focusHidden}
                     />
+                    {watching &&
+                        game &&
+                        (stream ? (
+                            <iframe
+                                // A new link gets a new frame, so Back leaves the page rather than stepping back to the old video.
+                                key={stream}
+                                src={stream}
+                                title={`Stream of ${game.team_a.name} v ${game.team_b.name}`}
+                                allow="autoplay; encrypted-media; fullscreen; picture-in-picture"
+                                // YouTube refuses to play without knowing the site.
+                                referrerPolicy="strict-origin-when-cross-origin"
+                                // Short enough to keep the score in view below it.
+                                className={`mx-auto mt-6 aspect-video w-full max-w-[calc(45vh*16/9)] rounded-3xl max-md:rounded-xl ${focus ? 'max-md:mt-0' : ''}`}
+                            />
+                        ) : (
+                            <p
+                                role="status"
+                                className="mt-6 text-center text-sm text-[var(--tl-faded)]"
+                            >
+                                There is no stream for this game at the moment.
+                            </p>
+                        ))}
                     {tab === 'officials' && (
                         <GameOfficials eventId={eventId} gameId={gameId} />
                     )}
@@ -1297,7 +1416,7 @@ export default function EventGame({
                                     admins, who can reopen the game.
                                 </p>
                             )}
-                            {canClaim && (
+                            {canClaim && !watching && (
                                 <form
                                     onSubmit={claimGame}
                                     className="mt-6 flex flex-col items-center gap-2"
@@ -1545,7 +1664,7 @@ function changeText(change: Change, gameEvents: GameEvent[]): string {
     return `${verb} ${changed ? gameEventText(changed) : 'an event'}`;
 }
 
-/** What the timekeeper needs to know about changes made without a signal. */
+/** What the timekeeper needs to know about changes made without a signal, or while signed out. */
 function OfflineNotice({
     waiting,
     offline,
@@ -1586,7 +1705,7 @@ function OfflineNotice({
             {refused !== null && (
                 <div className={`${box} border-red-300/40`}>
                     <p role="alert" className="text-red-200">
-                        Changes made offline were not accepted. {refused}
+                        Your latest changes were not saved. {refused}
                     </p>
                     <p className="mt-2">They are kept on this device:</p>
                     <ul className="mt-1 list-disc pl-5">
@@ -1621,9 +1740,9 @@ function OfflineNotice({
                 <div className={`${box} border-amber-300/50`}>
                     <div role="status">
                         <p>
-                            Added from another screen while you were offline. If
-                            you recorded one of these too, remove one of the
-                            two:
+                            Added from another screen while your changes were
+                            waiting. If you recorded one of these too, remove
+                            one of the two:
                         </p>
                         <ul className="mt-1 list-disc pl-5">
                             {added.map((item) => (
@@ -1653,7 +1772,7 @@ function DismissButton({ onClick }: { onClick: () => void }) {
 }
 
 // The flag can only be caught once this much game time has passed. Keep in
-// sync with FLAG_CATCH_MINUTE in EventsController.
+// sync with FLAG_CATCH_MINUTE in GamesController.
 const flagCatchMinute = 20;
 
 const gameEventButtons: {
